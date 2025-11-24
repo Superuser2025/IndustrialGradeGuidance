@@ -351,12 +351,13 @@ void DrawCommentary()
             ObjectDelete(0, old_label);
     }
 
-    // Draw commentary lines (newest on top, oldest at bottom)
-    // Show the most recent max_lines messages
+    // Draw commentary lines - NEWEST ON TOP, OLDEST AT BOTTOM
+    // Iterate BACKWARDS from newest to oldest
     int start_index = MathMax(0, commentary_count - max_lines);
     int display_line = 0;
 
-    for(int i = start_index; i < commentary_count; i++)
+    // Display in reverse order: newest (highest index) at top, oldest at bottom
+    for(int i = commentary_count - 1; i >= start_index; i--)
     {
         string label_name = prefix + "Comment_" + IntegerToString(display_line);
 
