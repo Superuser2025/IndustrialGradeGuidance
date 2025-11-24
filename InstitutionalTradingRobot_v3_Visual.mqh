@@ -318,15 +318,15 @@ void DrawDashboard()
 }
 
 //+------------------------------------------------------------------+
-//| DRAW COMMENTARY                                                   |
+//| DRAW COMMENTARY (50 messages, scrolling, newest on top)          |
 //+------------------------------------------------------------------+
 void DrawCommentary()
 {
     int x = Dashboard_X;
     int y = Dashboard_Y + 500;
-    int width = 600;
-    int line_height = 16;
-    int max_lines = 25;
+    int width = 700;
+    int line_height = 14;
+    int max_lines = 50;  // Show all 50 messages
 
     // Background box
     string box_name = prefix + "Commentary_Box";
@@ -343,12 +343,22 @@ void DrawCommentary()
         ObjectSetInteger(0, box_name, OBJPROP_BACK, true);
     }
 
-    // Draw commentary lines
+    // Clear all old commentary labels first
+    for(int j = 0; j < 100; j++)
+    {
+        string old_label = prefix + "Comment_" + IntegerToString(j);
+        if(ObjectFind(0, old_label) >= 0)
+            ObjectDelete(0, old_label);
+    }
+
+    // Draw commentary lines (newest on top, oldest at bottom)
+    // Show the most recent max_lines messages
     int start_index = MathMax(0, commentary_count - max_lines);
+    int display_line = 0;
 
     for(int i = start_index; i < commentary_count; i++)
     {
-        string label_name = prefix + "Comment_" + IntegerToString(i);
+        string label_name = prefix + "Comment_" + IntegerToString(display_line);
 
         if(ObjectFind(0, label_name) < 0)
         {
@@ -360,9 +370,11 @@ void DrawCommentary()
         }
 
         ObjectSetInteger(0, label_name, OBJPROP_XDISTANCE, x + 5);
-        ObjectSetInteger(0, label_name, OBJPROP_YDISTANCE, y + 5 + (i - start_index) * line_height);
+        ObjectSetInteger(0, label_name, OBJPROP_YDISTANCE, y + 5 + display_line * line_height);
         ObjectSetString(0, label_name, OBJPROP_TEXT, commentary_buffer[i].text);
         ObjectSetInteger(0, label_name, OBJPROP_COLOR, commentary_buffer[i].text_color);
+
+        display_line++;
     }
 }
 

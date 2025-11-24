@@ -17,11 +17,18 @@
 //| INPUT PARAMETERS - INSTITUTIONAL CONFIGURATION                    |
 //+------------------------------------------------------------------+
 input group "═════════ CORE SETTINGS ═════════"
-input bool     EnableTrading = false;                   // Enable Auto Trading (START FALSE!)
-input bool     IndicatorMode = true;                    // Visual Analysis Mode
+input bool     EnableTrading = true;                    // Enable Auto Trading
+input bool     IndicatorMode = false;                   // Visual Analysis Mode
 input ENUM_TIMEFRAMES PreferredTimeframe = PERIOD_H4;   // Trading Timeframe (H4 Default)
-input double   MinLotSize = 0.01;                       // Minimum Lot Size
+input double   MinLotSize = 0.01;                       // Minimum Lot Size (0.01 lots)
 input int      MagicNumber = 123456;                    // Magic Number
+
+input group "═════════ ORDER EXECUTION SETTINGS ═════════"
+input bool     UseMarketOrders = true;                  // Use Market Orders (false = Pending Orders)
+input bool     UsePendingOrders = false;                // Use Pending Orders (various types)
+input double   PendingOrderDistance = 10.0;             // Pending Order Distance (pips from current price)
+input bool     AllowUnlimitedOrders = true;             // Allow Unlimited Orders
+input bool     PreventDuplicateOrders = true;           // Prevent Duplicate Orders
 
 input group "═════════ FIX #1-3: EXECUTION QUALITY ═════════"
 input bool     UseVolumeFilter = true;                  // Volume Confirmation Required
@@ -181,6 +188,10 @@ struct FairValueGap
     bool        is_bullish;
     bool        filled;
     double      fill_percentage;
+    int         visit_count;
+    datetime    first_visit_time;
+    datetime    last_visit_time;
+    bool        ever_visited;
 };
 
 // Order Block
@@ -193,6 +204,9 @@ struct OrderBlock
     int         test_count;
     bool        invalidated;
     datetime    last_test_time;
+    int         visit_count;
+    datetime    first_visit_time;
+    bool        ever_visited;
 };
 
 // Market Structure
@@ -337,9 +351,13 @@ VolatilityData      volatility_data;
 DashboardData       dashboard;
 TradeDecision       last_decision;
 
-// Commentary System
+// Commentary System (Enhanced - 50 messages, 200 char limit, scrolling)
 CommentaryLine      commentary_buffer[50];
 int                 commentary_count = 0;
+
+// Price Action Commentary System
+CommentaryLine      pa_commentary_buffer[50];
+int                 pa_commentary_count = 0;
 
 // Pattern Performance (FIX #17)
 PatternPerformance  pattern_performance[100];
@@ -362,6 +380,32 @@ double              peak_balance = 0;
 int                 dynamic_confluence_required = 3;
 double              dynamic_risk_percent = 0.5;
 double              dynamic_tp1 = 2.0;
+
+// Global filter flags (referenced with g_ prefix in functions)
+bool                g_UseVolumeFilter = UseVolumeFilter;
+bool                g_UseSpreadFilter = UseSpreadFilter;
+bool                g_UseSessionFilter = UseSessionFilter;
+bool                g_UseNewsFilter = UseNewsFilter;
+bool                g_UseMTFConfirmation = UseMTFConfirmation;
+bool                g_UseCorrelationFilter = UseCorrelationFilter;
+bool                g_UseOrderBlockInvalidation = UseOrderBlockInvalidation;
+bool                g_UsePatternTracking = UsePatternTracking;
+bool                g_UseRegimeStrategy = UseRegimeStrategy;
+bool                g_EnableTrading = EnableTrading;
+bool                g_ShowDashboard = ShowDashboard;
+
+// Visual toggles
+bool                g_ShowLiquidityZones = true;
+bool                g_ShowFVGZones = true;
+bool                g_ShowOrderBlocks = true;
+bool                g_ShowPatternBoxes = true;
+bool                g_ShowPatternLabels = true;
+
+// Lower timeframe pattern detection
+PatternInfo         active_pattern_h1;
+bool                has_active_pattern_h1 = false;
+PatternInfo         active_pattern_m15;
+bool                has_active_pattern_m15 = false;
 
 // Object prefix
 string              prefix = "IGTR3_";
@@ -966,13 +1010,17 @@ ENUM_TIMEFRAMES GetHigherTimeframe(ENUM_TIMEFRAMES current)
 }
 
 //+------------------------------------------------------------------+
-//| Add Commentary Line                                               |
+//| Add Commentary Line (200 character limit, scrolling display)     |
 //+------------------------------------------------------------------+
 void AddComment(string text, color text_color, int priority)
 {
     if(!ShowCommentary) return;
 
-    // Shift buffer if full
+    // Enforce 200 character limit
+    if(StringLen(text) > 200)
+        text = StringSubstr(text, 0, 197) + "...";
+
+    // Shift buffer if full (scrolling - older messages fall off)
     if(commentary_count >= 50)
     {
         for(int i = 0; i < 49; i++)
@@ -989,6 +1037,35 @@ void AddComment(string text, color text_color, int priority)
     // Print critical messages to terminal
     if(priority == PRIORITY_CRITICAL)
         Print(">>> ", text);
+}
+
+//+------------------------------------------------------------------+
+//| Add Price Action Commentary (Separate buffer, 200 char limit)    |
+//+------------------------------------------------------------------+
+void AddPriceActionComment(string text, color text_color, int priority, datetime zone_time = 0)
+{
+    if(!ShowCommentary) return;
+
+    // Enforce 200 character limit for strategic information
+    if(StringLen(text) > 200)
+        text = StringSubstr(text, 0, 197) + "...";
+
+    // Shift buffer if full (newer commentary pushes older ones down and out)
+    if(pa_commentary_count >= 50)
+    {
+        for(int i = 0; i < 49; i++)
+            pa_commentary_buffer[i] = pa_commentary_buffer[i+1];
+        pa_commentary_count = 49;
+    }
+
+    pa_commentary_buffer[pa_commentary_count].text = text;
+    pa_commentary_buffer[pa_commentary_count].text_color = text_color;
+    pa_commentary_buffer[pa_commentary_count].timestamp = TimeCurrent();
+    pa_commentary_buffer[pa_commentary_count].priority = priority;
+    pa_commentary_count++;
+
+    // Also add to main commentary for integration
+    AddComment(text, text_color, priority);
 }
 
 //+------------------------------------------------------------------+

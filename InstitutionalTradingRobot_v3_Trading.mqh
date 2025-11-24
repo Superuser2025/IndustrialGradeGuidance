@@ -406,30 +406,90 @@ double CalculateDynamicRisk()
 }
 
 //+------------------------------------------------------------------+
-//| EXECUTE TRADE                                                     |
+//| CHECK FOR DUPLICATE ORDERS                                        |
+//+------------------------------------------------------------------+
+bool IsDuplicateOrder(bool is_buy, double entry_price)
+{
+    if(!PreventDuplicateOrders)
+        return false;
+
+    double tolerance = 10 * _Point;  // 10 pips tolerance
+
+    for(int i = 0; i < PositionsTotal(); i++)
+    {
+        if(position.SelectByIndex(i))
+        {
+            if(position.Symbol() == _Symbol && position.Magic() == MagicNumber)
+            {
+                bool same_direction = (is_buy && position.Type() == POSITION_TYPE_BUY) ||
+                                     (!is_buy && position.Type() == POSITION_TYPE_SELL);
+
+                if(same_direction && MathAbs(position.PriceOpen() - entry_price) < tolerance)
+                {
+                    AddComment("⚠ DUPLICATE ORDER PREVENTED - Similar trade already exists", clrOrange, PRIORITY_IMPORTANT);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Check pending orders too
+    for(int i = 0; i < OrdersTotal(); i++)
+    {
+        ulong ticket = OrderGetTicket(i);
+        if(ticket > 0)
+        {
+            if(OrderGetString(ORDER_SYMBOL) == _Symbol && OrderGetInteger(ORDER_MAGIC) == MagicNumber)
+            {
+                ENUM_ORDER_TYPE order_type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+                bool same_direction = (is_buy && (order_type == ORDER_TYPE_BUY_LIMIT || order_type == ORDER_TYPE_BUY_STOP)) ||
+                                     (!is_buy && (order_type == ORDER_TYPE_SELL_LIMIT || order_type == ORDER_TYPE_SELL_STOP));
+
+                double order_price = OrderGetDouble(ORDER_PRICE_OPEN);
+                if(same_direction && MathAbs(order_price - entry_price) < tolerance)
+                {
+                    AddComment("⚠ DUPLICATE PENDING ORDER PREVENTED", clrOrange, PRIORITY_IMPORTANT);
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+//+------------------------------------------------------------------+
+//| EXECUTE TRADE (Market or Pending Orders)                         |
 //+------------------------------------------------------------------+
 void ExecuteTrade(double risk_percent, double slippage)
 {
     bool is_buy = active_pattern.is_bullish;
-    double entry_price = SymbolInfoDouble(_Symbol, is_buy ? SYMBOL_ASK : SYMBOL_BID);
+    double current_price = SymbolInfoDouble(_Symbol, is_buy ? SYMBOL_ASK : SYMBOL_BID);
 
-    // Apply slippage
-    entry_price += is_buy ? slippage : -slippage;
+    // Check for duplicate orders
+    if(IsDuplicateOrder(is_buy, current_price))
+        return;
+
+    // Check if unlimited orders allowed
+    if(!AllowUnlimitedOrders && PositionsTotal() >= MaxOpenTrades)
+    {
+        AddComment("⛔ ORDER LIMIT REACHED", clrRed, PRIORITY_CRITICAL);
+        return;
+    }
 
     // Calculate Stop Loss
     double sl = CalculateStopLoss(is_buy);
 
     // Calculate lot size
-    double sl_pips = MathAbs(entry_price - sl) / _Point;
+    double sl_pips = MathAbs(current_price - sl) / _Point;
     double lot_size = CalculateLotSize(sl_pips, risk_percent);
 
     // Calculate Take Profits
     double tp1, tp2, tp3;
-    CalculateTakeProfits(is_buy, entry_price, sl, tp1, tp2, tp3);
+    CalculateTakeProfits(is_buy, current_price, sl, tp1, tp2, tp3);
 
     AddComment("═══ EXECUTING TRADE ═══", clrWhite, PRIORITY_CRITICAL);
     AddComment("Direction: " + (is_buy ? "BUY" : "SELL"), is_buy ? clrLime : clrRed, PRIORITY_CRITICAL);
-    AddComment("Entry: " + DoubleToString(entry_price, _Digits), clrWhite, PRIORITY_IMPORTANT);
     AddComment("Stop Loss: " + DoubleToString(sl, _Digits) + " (" +
               DoubleToString(sl_pips / 10, 1) + " pips)", clrRed, PRIORITY_IMPORTANT);
     AddComment("Take Profit: " + DoubleToString(tp1, _Digits), clrLime, PRIORITY_IMPORTANT);
@@ -439,10 +499,23 @@ void ExecuteTrade(double risk_percent, double slippage)
     bool success = false;
     string comment = "IGTR3|" + active_pattern.name + "|" + EnumToString(current_regime);
 
-    if(is_buy)
-        success = trade.Buy(lot_size, _Symbol, entry_price, sl, tp1, comment);
-    else
-        success = trade.Sell(lot_size, _Symbol, entry_price, sl, tp1, comment);
+    // Choose market or pending orders
+    if(UseMarketOrders)
+    {
+        // MARKET ORDERS
+        double entry_price = current_price + (is_buy ? slippage : -slippage);
+        AddComment("Entry: " + DoubleToString(entry_price, _Digits) + " (Market)", clrWhite, PRIORITY_IMPORTANT);
+
+        if(is_buy)
+            success = trade.Buy(lot_size, _Symbol, 0, sl, tp1, comment);
+        else
+            success = trade.Sell(lot_size, _Symbol, 0, sl, tp1, comment);
+    }
+    else if(UsePendingOrders)
+    {
+        // PENDING ORDERS - Use intelligent order type selection
+        success = ExecutePendingOrder(is_buy, current_price, lot_size, sl, tp1, comment);
+    }
 
     if(success)
     {
@@ -455,6 +528,67 @@ void ExecuteTrade(double risk_percent, double slippage)
         AddComment("✗ TRADE FAILED: " + IntegerToString(GetLastError()), clrRed, PRIORITY_CRITICAL);
         AddComment("ADVICE: Check account balance, margin, and broker connection", clrOrange, PRIORITY_CRITICAL);
     }
+}
+
+//+------------------------------------------------------------------+
+//| EXECUTE PENDING ORDER (All MT5 Order Types)                      |
+//+------------------------------------------------------------------+
+bool ExecutePendingOrder(bool is_buy, double current_price, double lot_size, double sl, double tp, string comment)
+{
+    double distance_pips = PendingOrderDistance * _Point * 10;
+    double entry_price = 0;
+    ENUM_ORDER_TYPE order_type;
+
+    // Determine best pending order type based on market conditions
+    if(is_buy)
+    {
+        // BUY orders
+        if(current_bias == BIAS_BULLISH && current_regime == REGIME_TREND)
+        {
+            // BUY STOP - breakout entry above current price
+            entry_price = current_price + distance_pips;
+            order_type = ORDER_TYPE_BUY_STOP;
+            AddComment("Entry: " + DoubleToString(entry_price, _Digits) + " (Buy Stop)", clrWhite, PRIORITY_IMPORTANT);
+        }
+        else
+        {
+            // BUY LIMIT - pullback entry below current price
+            entry_price = current_price - distance_pips;
+            order_type = ORDER_TYPE_BUY_LIMIT;
+            AddComment("Entry: " + DoubleToString(entry_price, _Digits) + " (Buy Limit)", clrWhite, PRIORITY_IMPORTANT);
+        }
+    }
+    else
+    {
+        // SELL orders
+        if(current_bias == BIAS_BEARISH && current_regime == REGIME_TREND)
+        {
+            // SELL STOP - breakout entry below current price
+            entry_price = current_price - distance_pips;
+            order_type = ORDER_TYPE_SELL_STOP;
+            AddComment("Entry: " + DoubleToString(entry_price, _Digits) + " (Sell Stop)", clrWhite, PRIORITY_IMPORTANT);
+        }
+        else
+        {
+            // SELL LIMIT - pullback entry above current price
+            entry_price = current_price + distance_pips;
+            order_type = ORDER_TYPE_SELL_LIMIT;
+            AddComment("Entry: " + DoubleToString(entry_price, _Digits) + " (Sell Limit)", clrWhite, PRIORITY_IMPORTANT);
+        }
+    }
+
+    // Place the pending order
+    bool success = trade.OrderOpen(_Symbol, order_type, lot_size, 0, entry_price, sl, tp,
+                                   ORDER_TIME_GTC, 0, comment);
+
+    if(success)
+    {
+        AddComment("✓ PENDING ORDER PLACED: " + EnumToString(order_type), clrLime, PRIORITY_IMPORTANT);
+        AddComment("ADVICE: Order will execute when price reaches " + DoubleToString(entry_price, _Digits),
+                  clrAqua, PRIORITY_INFO);
+    }
+
+    return success;
 }
 
 //+------------------------------------------------------------------+
